@@ -138,6 +138,9 @@ export const CONTEXTUAL_KEYWORD_PATTERNS = [
   String.raw`\btemplate\b(?=\s+(?:partial\s+|~\s*)?datasource\b)`,
   // datasource status clause
   String.raw`\bstate\s+(?:published|unpublished)\b`,
+  // `file 'script.py' args('a', 1)`: arguments passed to a file-backed
+  // datasource. Gated on the paren -- `args` is a plausible concept name.
+  String.raw`\bargs\b(?=\s*\()`,
   // chart statement: the chart types are far too generic to match standalone
   String.raw`\blayer\s+(?:line|barh|bar|point|area|headline|donut|heatmap|boxplot|treemap)\b`,
   String.raw`\bplace\s+(?:hline|vline)\s+at\b`,
