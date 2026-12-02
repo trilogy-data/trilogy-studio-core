@@ -1,4 +1,4 @@
-pytrilogy==0.3.553
+pytrilogy==0.3.554
 fastapi
 click-default-group
 uvicorn
