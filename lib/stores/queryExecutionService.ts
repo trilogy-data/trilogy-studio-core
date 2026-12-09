@@ -493,7 +493,7 @@ export default class QueryExecutionService {
         if (onProgress)
           onProgress({
             message: 'Connection is not active... Attempting to automatically reconnect.',
-            error: true,
+            running: true,
           })
         await this.connectionProvider.ensureConnected(connectionId)
         if (onProgress) onProgress({ message: 'Reconnect Successful', running: true })
@@ -1070,7 +1070,7 @@ export default class QueryExecutionService {
         if (onProgress)
           onProgress({
             message: 'Connection is not active... Attempting to automatically reconnect.',
-            error: true,
+            running: true,
           })
         await this.connectionProvider.ensureConnected(connectionId)
         if (onProgress) onProgress({ message: 'Reconnect Successful', running: true })

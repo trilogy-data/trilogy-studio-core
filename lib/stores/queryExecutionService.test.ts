@@ -85,16 +85,25 @@ describe('QueryExecutionService', () => {
     const { provider, executeSql, ensureConnected } = makeProvider({ connected: false })
     const service = new QueryExecutionService(resolver, provider, false)
 
-    const { resultPromise } = await service.executeQuery('worker-duckdb', {
-      text: 'select value',
-      editorType: 'trilogy',
-      imports: [{ name: 'core', alias: 'core' }],
-      extraContent: [{ alias: 'dashboard', contents: 'const dashboard <- 2;' }],
-    })
+    const onProgress = vi.fn()
+    const { resultPromise } = await service.executeQuery(
+      'worker-duckdb',
+      {
+        text: 'select value',
+        editorType: 'trilogy',
+        imports: [{ name: 'core', alias: 'core' }],
+        extraContent: [{ alias: 'dashboard', contents: 'const dashboard <- 2;' }],
+      },
+      undefined,
+      onProgress,
+    )
 
     const result = await resultPromise
 
     expect(ensureConnected).toHaveBeenCalledWith('worker-duckdb')
+    const reconnect = onProgress.mock.calls[0][0]
+    expect(reconnect.running).toBe(true)
+    expect(reconnect.error).toBeFalsy()
     expect(resolver.resolve_query).toHaveBeenCalledWith(
       'select value',
       'duckdb',
@@ -113,6 +122,33 @@ describe('QueryExecutionService', () => {
     expect(executeSql).toHaveBeenCalledWith('select 1 as value', null)
     expect(result.success).toBe(true)
     expect(result.results?.data).toEqual([{ value: 1 }])
+  })
+
+  it('only reports a batch reconnect error when the attempt fails', async () => {
+    const { provider, ensureConnected, executeSql } = makeProvider({ connected: false })
+    ensureConnected.mockRejectedValueOnce(new Error('offline'))
+    const service = new QueryExecutionService({} as any, provider, false)
+    const onProgress = vi.fn()
+    const onFailure = vi.fn()
+
+    const { resultPromise } = await service.executeQueriesBatch(
+      'worker-duckdb',
+      [{ query: 'select value', label: 'value' }],
+      'trilogy',
+      [],
+      undefined,
+      {},
+      undefined,
+      onProgress,
+      { value: onFailure },
+    )
+
+    expect((await resultPromise).success).toBe(false)
+    const reconnect = onProgress.mock.calls[0][0]
+    expect(reconnect.running).toBe(true)
+    expect(reconnect.error).toBeFalsy()
+    expect(onFailure).toHaveBeenCalledWith(expect.objectContaining({ error: true, running: false }))
+    expect(executeSql).not.toHaveBeenCalled()
   })
 
   it('surfaces the chart a `chart ...` statement declared', async () => {
