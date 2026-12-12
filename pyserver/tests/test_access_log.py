@@ -297,8 +297,11 @@ def _federation(handler) -> access_log.FlyFederation:
     return federation
 
 
-def _google(request: httpx.Request) -> httpx.Response | None:
-    """Fly's token endpoint and Google's two, answering as the real ones do."""
+def _google(
+    request: httpx.Request, bigquery: httpx.Response | None = None
+) -> httpx.Response:
+    """Fly's token endpoint and Google's two, answering as the real ones do;
+    any other request is BigQuery's and gets ``bigquery``."""
     if request.url.host == "localhost":
         return httpx.Response(200, text="fly.identity.token")
     if request.url.host == "sts.googleapis.com":
@@ -307,7 +310,8 @@ def _google(request: httpx.Request) -> httpx.Response | None:
         return httpx.Response(
             200, json={"accessToken": "tok", "expireTime": "2099-01-01T00:00:00Z"}
         )
-    return None
+    assert bigquery is not None, f"unexpected request to {request.url}"
+    return bigquery
 
 
 def test_federation_exchanges_the_fly_token_for_one_as_the_service_account():
@@ -351,8 +355,9 @@ def test_insert_fetches_one_token_and_streams_rows():
 
     def handler(request: httpx.Request) -> httpx.Response:
         calls.append(request)
-        return _google(request) or httpx.Response(
-            200, json={"kind": "bigquery#tableDataInsertAllResponse"}
+        return _google(
+            request,
+            httpx.Response(200, json={"kind": "bigquery#tableDataInsertAllResponse"}),
         )
 
     table = access_log.BigQueryTable(
@@ -383,8 +388,8 @@ def test_insert_fetches_one_token_and_streams_rows():
 
 def test_a_row_refusal_is_an_error():
     def handler(request: httpx.Request) -> httpx.Response:
-        return _google(request) or httpx.Response(
-            200, json={"insertErrors": [{"index": 0}]}
+        return _google(
+            request, httpx.Response(200, json={"insertErrors": [{"index": 0}]})
         )
 
     table = access_log.BigQueryTable("p.d.t", _federation(handler))
