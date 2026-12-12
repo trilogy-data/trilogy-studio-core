@@ -9,7 +9,10 @@ they take, or how often the request gate turns callers away.
 Off unless ``ACCESS_LOG=bigquery``. The desktop bundle, local development and
 the test suite record nothing. Deployed (fly.toml), rows stream to
 ``ACCESS_LOG_TABLE`` (``project.dataset.table``) with ``tabledata.insertAll``
-as the service account whose JSON key is in ``GCP_SA_KEY``. The table and its
+as the service account named by ``GCP_SERVICE_ACCOUNT``. No Google secret is
+stored: Fly signs an identity token for the Machine, and the workload identity
+provider in ``GCP_WORKLOAD_IDENTITY_PROVIDER`` exchanges it for an access token
+(:class:`FlyFederation`). The table, the account, the provider and the table's
 schema live in trilogy-cloud's terraform (``terraform/api_logs.tf``,
 ``terraform/schemas/resolver_requests.json``); :func:`bigquery_row` must match
 that schema column for column.
@@ -85,7 +88,11 @@ MAX_HOST_CHARS = 120
 MAX_AS_ORG_CHARS = 200
 MAX_DIALECT_CHARS = 40
 
-TOKEN_URL = "https://oauth2.googleapis.com/token"
+#: Fly's Machines API socket. Root-only as mounted; drop_privileges.py hands
+#: it to the app user before the server starts.
+FLY_API_SOCKET = "/.fly/api"
+STS_URL = "https://sts.googleapis.com/v1/token"
+IAM_CREDENTIALS_URL = "https://iamcredentials.googleapis.com/v1"
 SCOPE = "https://www.googleapis.com/auth/bigquery.insertdata"
 #: Refresh this long before Google's stated expiry.
 TOKEN_SLACK_SECONDS = 300
@@ -256,18 +263,89 @@ class Geo:
 # ---------------------------------------------------------------------------
 
 
+class FlyFederation:
+    """Access tokens as a service account, from this Machine's Fly identity.
+
+    Three calls, none of them holding a secret: Fly signs a 10-minute identity
+    token whose audience is the workload identity provider; Google's STS
+    exchanges it for a federated token; that token mints an access token as
+    the service account, which the provider's bindings must allow."""
+
+    def __init__(self, provider: str, service_account: str):
+        if not re.fullmatch(
+            r"projects/\d+/locations/global/workloadIdentityPools/[a-z0-9-]+"
+            r"/providers/[a-z0-9-]+",
+            provider,
+        ):
+            raise ValueError(
+                f"GCP_WORKLOAD_IDENTITY_PROVIDER={provider} is not "
+                "projects/NUMBER/locations/global/workloadIdentityPools/POOL"
+                "/providers/PROVIDER"
+            )
+        if not re.fullmatch(r"[a-z0-9-]+@[a-z0-9.-]+", service_account):
+            raise ValueError(
+                f"GCP_SERVICE_ACCOUNT={service_account} is not a service account email"
+            )
+        self.provider = provider
+        self.service_account = service_account
+        self.http = httpx.Client(timeout=30.0)
+        self.fly_http: httpx.Client | None = None
+
+    def fly_token(self) -> str:
+        if self.fly_http is None:
+            self.fly_http = httpx.Client(
+                transport=httpx.HTTPTransport(uds=FLY_API_SOCKET), timeout=10.0
+            )
+        response = self.fly_http.post(
+            "http://localhost/v1/tokens/oidc",
+            json={"aud": f"https://iam.googleapis.com/{self.provider}"},
+        )
+        response.raise_for_status()
+        return response.text.strip()
+
+    def access_token(self, scope: str) -> tuple[str, float]:
+        """A token for ``scope`` and the epoch second it expires at."""
+        exchange = self.http.post(
+            STS_URL,
+            data={
+                "grant_type": "urn:ietf:params:oauth:grant-type:token-exchange",
+                "audience": f"//iam.googleapis.com/{self.provider}",
+                "scope": "https://www.googleapis.com/auth/cloud-platform",
+                "requested_token_type": "urn:ietf:params:oauth:token-type:access_token",
+                "subject_token": self.fly_token(),
+                "subject_token_type": "urn:ietf:params:oauth:token-type:jwt",
+            },
+        )
+        _raise_for(exchange, "the token exchange")
+        minted = self.http.post(
+            f"{IAM_CREDENTIALS_URL}/projects/-/serviceAccounts/"
+            f"{self.service_account}:generateAccessToken",
+            headers={"Authorization": f"Bearer {exchange.json()['access_token']}"},
+            json={"scope": [scope], "lifetime": "3600s"},
+        )
+        _raise_for(minted, f"a token as {self.service_account}")
+        body = minted.json()
+        expires = datetime.fromisoformat(body["expireTime"].replace("Z", "+00:00"))
+        return body["accessToken"], expires.timestamp()
+
+
+def _raise_for(response: httpx.Response, what: str) -> None:
+    """Google's refusals say why in the body; ``raise_for_status`` drops it."""
+    if response.status_code >= 300:
+        raise RuntimeError(
+            f"{what} returned {response.status_code}: {response.text[:500]}"
+        )
+
+
 class BigQueryTable:
     """A table written with streaming inserts as a service account."""
 
-    def __init__(self, spec: str, credentials: dict[str, Any]):
+    def __init__(self, spec: str, credentials: FlyFederation):
         parts = spec.split(".")
         if len(parts) != 3 or not all(
             re.fullmatch(r"[A-Za-z0-9_\-]+", p) for p in parts
         ):
             raise ValueError(f"ACCESS_LOG_TABLE={spec} is not project.dataset.table")
-        for key in ("client_email", "private_key"):
-            if not credentials.get(key):
-                raise ValueError(f"GCP_SA_KEY has no {key}")
         self.project, self.dataset, self.table = parts
         self.credentials = credentials
         self._token: str | None = None
@@ -286,38 +364,12 @@ class BigQueryTable:
         )
 
     def access_token(self) -> str:
-        """An OAuth token from the key's signed JWT (the service-account
-        flow), cached until shortly before it expires."""
+        """The service account's token, cached until shortly before it expires."""
         now = time.time()
         if self._token and now < self._token_expires:
             return self._token
-        import jwt
-
-        assertion = jwt.encode(
-            {
-                "iss": self.credentials["client_email"],
-                "scope": SCOPE,
-                "aud": TOKEN_URL,
-                "iat": int(now),
-                "exp": int(now) + 3600,
-            },
-            self.credentials["private_key"],
-            algorithm="RS256",
-            headers={"kid": self.credentials.get("private_key_id", "")},
-        )
-        response = self.http.post(
-            TOKEN_URL,
-            data={
-                "grant_type": "urn:ietf:params:oauth:grant-type:jwt-bearer",
-                "assertion": assertion,
-            },
-        )
-        response.raise_for_status()
-        body = response.json()
-        self._token = body["access_token"]
-        self._token_expires = (
-            now + int(body.get("expires_in", 3600)) - TOKEN_SLACK_SECONDS
-        )
+        self._token, expires = self.credentials.access_token(SCOPE)
+        self._token_expires = expires - TOKEN_SLACK_SECONDS
         return self._token
 
     def insert(self, rows: list[AccessRecord]) -> None:
@@ -427,7 +479,7 @@ class AccessLog:
 
 def from_env() -> AccessLog | None:
     """The configured access log, or None when ``ACCESS_LOG`` is unset or
-    ``off``. A misconfigured log (no table, no usable key) is logged as an
+    ``off``. A misconfigured log (no table, no identity to write as) is logged as an
     error and the server runs without one: the resolver serves every studio
     user, and losing a day of traffic rows is the cheaper failure."""
     mode = (os.environ.get("ACCESS_LOG") or "off").strip().lower()
@@ -448,15 +500,14 @@ def _bigquery_from_env(mode: str) -> AccessLog:
         raise RuntimeError(
             "ACCESS_LOG=bigquery needs ACCESS_LOG_TABLE (project.dataset.table)"
         )
-    try:
-        credentials = json.loads(os.environ.get("GCP_SA_KEY") or "")
-    except json.JSONDecodeError:
+    provider = (os.environ.get("GCP_WORKLOAD_IDENTITY_PROVIDER") or "").strip()
+    service_account = (os.environ.get("GCP_SERVICE_ACCOUNT") or "").strip()
+    if not provider or not service_account:
         raise RuntimeError(
-            "ACCESS_LOG=bigquery needs GCP_SA_KEY (a service-account JSON key)"
-        ) from None
-    if not isinstance(credentials, dict):
-        raise TypeError("GCP_SA_KEY is not a service-account JSON key")
-    table = BigQueryTable(spec, credentials)
+            "ACCESS_LOG=bigquery needs GCP_WORKLOAD_IDENTITY_PROVIDER and "
+            "GCP_SERVICE_ACCOUNT (the identity the rows are written as)"
+        )
+    table = BigQueryTable(spec, FlyFederation(provider, service_account))
     logger.info("access log: streaming to BigQuery table %s", table.name)
     return AccessLog(table.insert, Geo.from_env())
 
@@ -539,9 +590,9 @@ def build_record(
         path=path,
         status=status,
         latency_ms=int((time.perf_counter() - started) * 1000),
-        request_bytes=int(content_length)
-        if content_length and content_length.isdigit()
-        else None,
+        request_bytes=(
+            int(content_length) if content_length and content_length.isdigit() else None
+        ),
         client_ip=_header(headers, b"fly-client-ip"),
         edge_region=_header(headers, b"fly-region"),
         user_agent=truncate(_header(headers, b"user-agent"), MAX_USER_AGENT_CHARS),
