@@ -24,12 +24,16 @@ primary_region = 'ewr'
 # The access log (access_log.py): one row per request, streamed to BigQuery
 # in trilogy-cloud's prod project, where the daily platform report reads it.
 # The table and the writer's service account are trilogy-cloud terraform
-# (terraform/api_logs.tf); the key is the GCP_SA_KEY secret, taken from
-# Secret Manager `trilogy-resolver-sa-key-prod`. Without it the server logs
-# an error at boot and runs unlogged.
+# (terraform/api_logs.tf, api-federation.tf). No key is stored: Fly signs an
+# identity token for the Machine and the provider below exchanges it for a
+# token as the service account, which can write this table and nothing else.
+# If the exchange is refused the writer logs a warning per batch and the
+# server runs unlogged.
 [env]
   ACCESS_LOG = 'bigquery'
   ACCESS_LOG_TABLE = 'trilogy-data-prod.api_logs.resolver_requests'
+  GCP_WORKLOAD_IDENTITY_PROVIDER = 'projects/96876886616/locations/global/workloadIdentityPools/fly-machines/providers/fly-oidc'
+  GCP_SERVICE_ACCOUNT = 'trilogy-resolver-prod@trilogy-data-prod.iam.gserviceaccount.com'
 
 [http_service]
   internal_port = 8080

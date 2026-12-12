@@ -6,8 +6,6 @@ from datetime import datetime, timezone
 
 import httpx
 import pytest
-from cryptography.hazmat.primitives import serialization
-from cryptography.hazmat.primitives.asymmetric import rsa
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.testclient import TestClient
@@ -23,6 +21,18 @@ PAYLOAD = {
         {"query": "select 1 -> one;", "label": "a"},
         {"query": "select 2 -> two;", "label": "b"},
     ],
+}
+
+PROVIDER = (
+    "projects/1/locations/global/workloadIdentityPools/fly-machines/providers/fly-oidc"
+)
+SERVICE_ACCOUNT = "resolver@example.iam.gserviceaccount.com"
+#: A complete deployed configuration; the misconfiguration cases break one part.
+FEDERATED = {
+    "ACCESS_LOG": "bigquery",
+    "ACCESS_LOG_TABLE": "p.d.t",
+    "GCP_WORKLOAD_IDENTITY_PROVIDER": PROVIDER,
+    "GCP_SERVICE_ACCOUNT": SERVICE_ACCOUNT,
 }
 
 #: trilogy-cloud's terraform/schemas/resolver_requests.json, column for column.
@@ -189,16 +199,32 @@ def test_masking():
     ("env", "message"),
     [
         ({"ACCESS_LOG": "bigquery"}, "ACCESS_LOG_TABLE"),
-        ({"ACCESS_LOG": "bigquery", "ACCESS_LOG_TABLE": "p.d.t"}, "GCP_SA_KEY"),
         (
-            {"ACCESS_LOG": "bigquery", "ACCESS_LOG_TABLE": "p.d", "GCP_SA_KEY": "{}"},
-            "project.dataset.table",
+            {"ACCESS_LOG": "bigquery", "ACCESS_LOG_TABLE": "p.d.t"},
+            "GCP_WORKLOAD_IDENTITY_PROVIDER",
         ),
+        (
+            {**FEDERATED, "ACCESS_LOG_TABLE": "p.d.t", "GCP_SERVICE_ACCOUNT": ""},
+            "GCP_SERVICE_ACCOUNT",
+        ),
+        (
+            {**FEDERATED, "ACCESS_LOG_TABLE": "p.d.t", "GCP_SERVICE_ACCOUNT": "x"},
+            "not a service account email",
+        ),
+        (
+            {
+                **FEDERATED,
+                "ACCESS_LOG_TABLE": "p.d.t",
+                "GCP_WORKLOAD_IDENTITY_PROVIDER": "fly-oidc",
+            },
+            "is not projects/NUMBER",
+        ),
+        ({**FEDERATED, "ACCESS_LOG_TABLE": "p.d"}, "project.dataset.table"),
         ({"ACCESS_LOG": "database"}, "not one of"),
     ],
 )
 def test_a_misconfigured_log_says_so_and_stays_off(monkeypatch, caplog, env, message):
-    for key in ("ACCESS_LOG", "ACCESS_LOG_TABLE", "GCP_SA_KEY"):
+    for key in FEDERATED:
         monkeypatch.delenv(key, raising=False)
     for key, value in env.items():
         monkeypatch.setenv(key, value)
@@ -257,31 +283,80 @@ def test_off_by_default(monkeypatch):
     assert access_log.from_env() is None
 
 
-def _service_account() -> dict:
-    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
-    pem = key.private_bytes(
-        serialization.Encoding.PEM,
-        serialization.PrivateFormat.PKCS8,
-        serialization.NoEncryption(),
-    ).decode()
-    return {
-        "client_email": "resolver@example.iam.gserviceaccount.com",
-        "private_key": pem,
-        "private_key_id": "k1",
-    }
+def test_a_complete_configuration_turns_the_log_on(monkeypatch):
+    for key, value in FEDERATED.items():
+        monkeypatch.setenv(key, value)
+    assert access_log.from_env() is not None
 
 
-def test_insert_signs_once_and_streams_rows():
+def _federation(handler) -> access_log.FlyFederation:
+    """A federation whose three hops (Fly, STS, IAM) all reach ``handler``."""
+    federation = access_log.FlyFederation(PROVIDER, SERVICE_ACCOUNT)
+    federation.http = httpx.Client(transport=httpx.MockTransport(handler))
+    federation.fly_http = httpx.Client(transport=httpx.MockTransport(handler))
+    return federation
+
+
+def _google(request: httpx.Request) -> httpx.Response | None:
+    """Fly's token endpoint and Google's two, answering as the real ones do."""
+    if request.url.host == "localhost":
+        return httpx.Response(200, text="fly.identity.token")
+    if request.url.host == "sts.googleapis.com":
+        return httpx.Response(200, json={"access_token": "federated"})
+    if request.url.host == "iamcredentials.googleapis.com":
+        return httpx.Response(
+            200, json={"accessToken": "tok", "expireTime": "2099-01-01T00:00:00Z"}
+        )
+    return None
+
+
+def test_federation_exchanges_the_fly_token_for_one_as_the_service_account():
     calls: list[httpx.Request] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
         calls.append(request)
-        if request.url.host == "oauth2.googleapis.com":
-            return httpx.Response(200, json={"access_token": "tok", "expires_in": 3600})
-        return httpx.Response(200, json={"kind": "bigquery#tableDataInsertAllResponse"})
+        return _google(request)
+
+    token, expires = _federation(handler).access_token("scope-a")
+    assert token == "tok"
+    assert expires == datetime(2099, 1, 1, tzinfo=timezone.utc).timestamp()
+
+    fly, sts, iam = calls
+    assert fly.url.path == "/v1/tokens/oidc"
+    assert json.loads(fly.content) == {"aud": f"https://iam.googleapis.com/{PROVIDER}"}
+    form = dict(pair.split("=", 1) for pair in sts.content.decode().split("&"))
+    assert form["subject_token"] == "fly.identity.token"
+    assert form["audience"] == f"%2F%2Fiam.googleapis.com%2F{PROVIDER}".replace(
+        "/", "%2F"
+    )
+    assert iam.url.path.endswith(
+        f"/serviceAccounts/{SERVICE_ACCOUNT}:generateAccessToken"
+    )
+    assert iam.headers["Authorization"] == "Bearer federated"
+    assert json.loads(iam.content) == {"scope": ["scope-a"], "lifetime": "3600s"}
+
+
+def test_a_refused_exchange_says_why():
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "sts.googleapis.com":
+            return httpx.Response(400, json={"error": "unauthorized_client"})
+        return _google(request)
+
+    with pytest.raises(RuntimeError, match="unauthorized_client"):
+        _federation(handler).access_token("scope-a")
+
+
+def test_insert_fetches_one_token_and_streams_rows():
+    calls: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request)
+        return _google(request) or httpx.Response(
+            200, json={"kind": "bigquery#tableDataInsertAllResponse"}
+        )
 
     table = access_log.BigQueryTable(
-        "proj.api_logs.resolver_requests", _service_account()
+        "proj.api_logs.resolver_requests", _federation(handler)
     )
     table.http = httpx.Client(transport=httpx.MockTransport(handler))
     record = access_log.AccessRecord(
@@ -294,7 +369,7 @@ def test_insert_signs_once_and_streams_rows():
     table.insert([record])
     table.insert([record])
 
-    token_calls = [c for c in calls if c.url.host == "oauth2.googleapis.com"]
+    token_calls = [c for c in calls if c.url.host == "iamcredentials.googleapis.com"]
     inserts = [c for c in calls if c.url.host == "bigquery.googleapis.com"]
     assert len(token_calls) == 1, "the token is cached"
     assert len(inserts) == 2
@@ -308,11 +383,11 @@ def test_insert_signs_once_and_streams_rows():
 
 def test_a_row_refusal_is_an_error():
     def handler(request: httpx.Request) -> httpx.Response:
-        if request.url.host == "oauth2.googleapis.com":
-            return httpx.Response(200, json={"access_token": "tok", "expires_in": 3600})
-        return httpx.Response(200, json={"insertErrors": [{"index": 0}]})
+        return _google(request) or httpx.Response(
+            200, json={"insertErrors": [{"index": 0}]}
+        )
 
-    table = access_log.BigQueryTable("p.d.t", _service_account())
+    table = access_log.BigQueryTable("p.d.t", _federation(handler))
     table.http = httpx.Client(transport=httpx.MockTransport(handler))
     record = access_log.AccessRecord(
         requested_at=datetime.now(timezone.utc),

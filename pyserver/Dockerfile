@@ -104,7 +104,10 @@ ENV GEOIP_COUNTRY_DB=/app/geoip/dbip-country-lite.mmdb     GEOIP_ASN_DB=/app/geo
 COPY *.py ./
 RUN chown -R appuser:appuser /app
 
-USER appuser
+# The container starts as root and drop_privileges.py runs the server as
+# appuser: on Fly the access log needs the Machine's API socket, which is
+# mounted root-only and has to be handed over first.
+ENTRYPOINT ["python", "drop_privileges.py"]
 EXPOSE 8080
 
 # curl is not present in the slim base image, so probe with the bundled
