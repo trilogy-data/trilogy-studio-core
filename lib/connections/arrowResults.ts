@@ -90,12 +90,16 @@ export function processArrowSchema(
   return headers
 }
 
+// A 128-bit DECIMAL arrives as four little-endian 32-bit words holding a
+// two's-complement integer. Read them as signed: unsigned, a negative value
+// such as a western longitude decodes as roughly 2^128 / 10^scale.
 function parseUint32ArrayToBigInt(arr: Uint32Array): bigint {
   if (arr.length !== 4) {
     throw new Error('Expected Uint32Array of length 4')
   }
-  return (
-    BigInt(arr[0]) + (BigInt(arr[1]) << 32n) + (BigInt(arr[2]) << 64n) + (BigInt(arr[3]) << 96n)
+  return BigInt.asIntN(
+    128,
+    BigInt(arr[0]) + (BigInt(arr[1]) << 32n) + (BigInt(arr[2]) << 64n) + (BigInt(arr[3]) << 96n),
   )
 }
 

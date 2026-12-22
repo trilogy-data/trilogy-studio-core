@@ -1,5 +1,15 @@
 import { describe, it, expect } from 'vitest'
-import { Field, Int32, List, Table, Utf8, vectorFromArray } from 'apache-arrow'
+import {
+  Decimal,
+  Field,
+  Int32,
+  List,
+  Table,
+  Utf8,
+  makeData,
+  makeVector,
+  vectorFromArray,
+} from 'apache-arrow'
 import { arrowBatchesToResults } from './arrowResults'
 import { ARRAY_IMPLICIT_COLUMN } from './constants'
 import { ColumnType } from '../editors/results'
@@ -32,5 +42,29 @@ describe('arrowBatchesToResults lists', () => {
       [{ [ARRAY_IMPLICIT_COLUMN]: 'b' }, { [ARRAY_IMPLICIT_COLUMN]: 'c' }],
       null,
     ])
+  })
+})
+
+// Four little-endian 32-bit words of a two's-complement 128-bit integer.
+function decimalWords(values: bigint[]): Uint32Array {
+  const words = new Uint32Array(values.length * 4)
+  values.forEach((value, row) => {
+    const unsigned = BigInt.asUintN(128, value)
+    for (let word = 0; word < 4; word += 1) {
+      words[row * 4 + word] = Number((unsigned >> BigInt(32 * word)) & 0xffffffffn)
+    }
+  })
+  return words
+}
+
+describe('arrowBatchesToResults decimals', () => {
+  it('keeps the sign of a negative DECIMAL', () => {
+    // DECIMAL(10,3), as DuckDB returns round(longitude, 3).
+    const raw = [-79688n, 43467n, 0n, -1n, 179999n, -180000n]
+    const type = new Decimal(3, 10, 128)
+    const lon = makeVector(makeData({ type, length: raw.length, data: decimalWords(raw) }))
+    const results = arrowBatchesToResults(new Table({ lon }).batches as any)
+    expect(results.headers.get('lon')?.type).toBe(ColumnType.FLOAT)
+    expect(results.data.map((r) => r.lon)).toEqual([-79.688, 43.467, 0, -0.001, 179.999, -180])
   })
 })
