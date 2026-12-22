@@ -16,11 +16,11 @@ concurrency:
   group: 'pages'
   cancel-in-progress: true
 jobs:
-  # Single deploy job since we're just deploying
-  deploy:
-    environment:
-      name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
+  # Build and deploy are separate jobs, as in GitHub's Pages starter workflow.
+  # With both in one job, deploy-pages asked for the artifact within a second
+  # of its upload and intermittently found none ("No artifacts named
+  # github-pages"); a job boundary gives the artifact time to be listed.
+  build:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -70,7 +70,14 @@ jobs:
         with:
           # Upload dist folder
           path: './dist'
-      
+
+  deploy:
+    needs: build
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    runs-on: ubuntu-latest
+    steps:
       - name: Deploy to GitHub Pages
         id: deployment
         uses: actions/deploy-pages@v5
