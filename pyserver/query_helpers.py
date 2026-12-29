@@ -33,12 +33,12 @@ from trilogy.core.statements.execute import (
     ProcessedShowStatement,
     ProcessedValidateStatement,
 )
-from trilogy.core.validation.environment import validate_environment
 from trilogy.dialect.base import BaseDialect
 from trilogy.dialect.metadata import (
     handle_processed_show_statement,
     handle_processed_validate_statement,
 )
+from trilogy.execution.validation.environment import validate_environment
 from trilogy.parser import parse_text
 
 from env_helpers import (

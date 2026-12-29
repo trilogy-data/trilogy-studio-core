@@ -18,7 +18,10 @@ from trilogy.core.models.core import (
     TraitDataType,
     ValidatedType,
 )
-from trilogy.core.models.environment import DictImportResolver, EnvironmentConfig
+from trilogy.core.models.environment.imports import (
+    DictImportResolver,
+    EnvironmentConfig,
+)
 from trilogy.core.statements.execute import (
     PROCESSED_STATEMENT_TYPES,
     ProcessedQuery,
