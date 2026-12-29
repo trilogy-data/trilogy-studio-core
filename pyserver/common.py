@@ -11,7 +11,7 @@ from trilogy.authoring import (
     MultiSelectStatement,
     WindowItem,
 )
-from trilogy.core.models.author import (
+from trilogy.core.models.author.functions import (
     FunctionCallWrapper,
 )
 from trilogy.parsing.render import Renderer

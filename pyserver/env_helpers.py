@@ -9,8 +9,11 @@ from trilogy.authoring import (
 from trilogy.constants import CONFIG
 from trilogy.core.enums import ConceptSource
 from trilogy.core.exceptions import InvalidSyntaxException
-from trilogy.core.models.datasource import Address
-from trilogy.core.models.environment import DictImportResolver, EnvironmentConfig
+from trilogy.core.models.datasource.address import Address
+from trilogy.core.models.environment.imports import (
+    DictImportResolver,
+    EnvironmentConfig,
+)
 from trilogy.parsing.exceptions import ParseError
 from trilogy.parsing.parse_engine_v2 import TopLevelStatementParser, parse_syntax
 from trilogy.parsing.v2.import_service import ImportEnvCacheKey

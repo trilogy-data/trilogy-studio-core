@@ -18,7 +18,7 @@ import re
 
 from trilogy import Environment
 from trilogy.core.enums import AddressType
-from trilogy.core.models.datasource import Address
+from trilogy.core.models.datasource.address import Address
 
 
 def _env_int(name: str, default: int) -> int:
